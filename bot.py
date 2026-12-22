@@ -1,6 +1,6 @@
-import asyncio, os, re, sqlite3
+import asyncio, hashlib, os, random, re, sqlite3
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import aiohttp, discord, yt_dlp
 from discord import app_commands
@@ -12,6 +12,9 @@ CACHE = Path("cache")
 CACHE.mkdir(exist_ok=True)
 MAX_SECONDS = 15 * 60
 ALLOWED = ("youtube.com", "youtu.be", "soundcloud.com")
+DISCORD_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+MAX_MP3_BYTES = 50 * 1024 * 1024
+SPOTIFY_TOKEN = Path("spotify_token.txt")
 
 db = sqlite3.connect("bot.db")
 db.row_factory = sqlite3.Row
@@ -42,21 +45,38 @@ async def announce(row):
 
 # ---------- Resolving links into (url, title) ----------
 async def spotify_tracks(url):
-    match = re.search(r"/(track|album)/([A-Za-z0-9]+)", url)
+    match = re.search(r"/(track|album|playlist)/([A-Za-z0-9]+)", url)
     if not match:
-        raise ValueError("Only Spotify track and album links are supported.")
+        raise ValueError("Use a track, album or playlist link.")
     kind, item = match.groups()
     auth = aiohttp.BasicAuth(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"])
+    grant = {"grant_type": "client_credentials"}
+    if kind == "playlist":  # needs your own login
+        if not SPOTIFY_TOKEN.exists():
+            raise ValueError("Run spotify_login.py first.")
+        grant = {"grant_type": "refresh_token", "refresh_token": SPOTIFY_TOKEN.read_text().strip()}
     async with aiohttp.ClientSession(raise_for_status=True) as s:
-        async with s.post("https://accounts.spotify.com/api/token",
-                          data={"grant_type": "client_credentials"}, auth=auth) as r:
-            token = (await r.json())["access_token"]
-        path = f"tracks/{item}" if kind == "track" else f"albums/{item}/tracks?limit=50"
-        async with s.get(f"https://api.spotify.com/v1/{path}",
-                         headers={"Authorization": f"Bearer {token}"}) as r:
-            data = await r.json()
-    tracks = [data] if kind == "track" else data["items"]
-    names = [f"{t['artists'][0]['name']} - {t['name']}" for t in tracks]
+        async with s.post("https://accounts.spotify.com/api/token", data=grant, auth=auth) as r:
+            token = await r.json()
+        if kind == "playlist" and token.get("refresh_token"):
+            SPOTIFY_TOKEN.write_text(token["refresh_token"])
+        path = {"track": f"tracks/{item}",
+                "album": f"albums/{item}/tracks?limit=50",
+                "playlist": f"playlists/{item}/items?limit=50"}[kind]
+        next_url, tracks = f"https://api.spotify.com/v1/{path}", []
+        headers = {"Authorization": f"Bearer {token['access_token']}"}
+        while next_url and len(tracks) < 200:
+            async with s.get(next_url, headers=headers) as r:
+                data = await r.json()
+            if kind == "track":
+                tracks, next_url = [data], None
+                continue
+            entries = data["items"]
+            if kind == "playlist":
+                entries = [e.get("item") or e.get("track") for e in entries]
+            tracks += [t for t in entries if t and t.get("artists")]
+            next_url = data.get("next")
+    names = [f"{t['artists'][0]['name']} - {t['name']}" for t in tracks[:200]]
     # Spotify gives us names only; the audio comes from a YouTube search
     return [(f"ytsearch1:{n}", n) for n in names]
 
@@ -77,8 +97,13 @@ async def resolve(query):
     host = urlparse(query).hostname or ""
     if host == "open.spotify.com":
         return await spotify_tracks(query)
+    if host in DISCORD_HOSTS:
+        name = unquote(Path(urlparse(query).path).name)
+        if not name.lower().endswith(".mp3"):
+            raise ValueError("Only MP3 files are supported from Discord.")
+        return [(query, name)]
     if not any(host == d or host.endswith("." + d) for d in ALLOWED):
-        raise ValueError("Use a YouTube, SoundCloud or Spotify link.")
+        raise ValueError("Use a YouTube, SoundCloud, Spotify or Discord MP3 link.")
     return await asyncio.to_thread(yt_lookup, query)
 
 # ---------- Downloading with a local cache ----------
@@ -99,11 +124,31 @@ def download(url):
         raise ValueError("Nothing downloaded (no result, live stream or too long).")
     return files[0]["filepath"]
 
+async def download_mp3(url):
+    key = hashlib.sha256(urlparse(url).path.encode()).hexdigest()[:24]
+    path = CACHE / f"discord-{key}.mp3"
+    if path.exists():
+        return str(path)
+    async with aiohttp.ClientSession(raise_for_status=True) as s:
+        async with s.get(url, allow_redirects=False) as r:
+            if r.status != 200:
+                raise ValueError("Couldn't download that file.")
+            data = bytearray()
+            async for chunk in r.content.iter_chunked(65536):
+                data += chunk
+                if len(data) > MAX_MP3_BYTES:
+                    raise ValueError("MP3 is over 50 MB.")
+    path.write_bytes(data)
+    return str(path)
+
 async def cached_file(url):
     row = db.execute("SELECT path FROM cache WHERE url=?", (url,)).fetchone()
     if row and Path(row["path"]).exists():
         return row["path"]
-    path = await asyncio.to_thread(download, url)
+    if urlparse(url).hostname in DISCORD_HOSTS:
+        path = await download_mp3(url)
+    else:
+        path = await asyncio.to_thread(download, url)
     with db:
         db.execute("INSERT OR REPLACE INTO cache VALUES(?,?)", (url, path))
     return path
@@ -165,13 +210,16 @@ async def join(interaction):
 def command(name, description):
     return bot.tree.command(name=name, description=description, guild=GUILD)
 
-@command("play", "Play a link or search YouTube")
+@command("play", "Play something")
+@app_commands.describe(query="Link or query")
 async def play(interaction: discord.Interaction, query: str):
     await interaction.response.defer()
     if not (vc := await join(interaction)):
         return
     try:
         tracks = await resolve(query)
+        if not tracks:
+            raise ValueError("Nothing found.")
     except Exception as e:
         return await interaction.followup.send(f"Couldn't load that: {e}"[:1900])
     with db:
@@ -181,7 +229,7 @@ async def play(interaction: discord.Interaction, query: str):
     name = tracks[0][1] if len(tracks) == 1 else f"{len(tracks)} tracks"
     await interaction.followup.send(f"Queued {name}"[:1900])
 
-@command("resume", "Resume paused playback")
+@command("resume", "Resume")
 async def resume(interaction: discord.Interaction):
     await interaction.response.defer()
     if vc := await join(interaction):
@@ -201,7 +249,7 @@ async def pause(interaction: discord.Interaction):
     async def action(vc): vc.pause()
     await control(interaction, action, "Paused.")
 
-@command("skip", "Skip the current track")
+@command("skip", "Skip")
 async def skip(interaction: discord.Interaction):
     async def action(vc):
         if vc.is_playing() or vc.is_paused():
@@ -210,14 +258,14 @@ async def skip(interaction: discord.Interaction):
             remove(row["id"])
     await control(interaction, action, "Skipped.")
 
-@command("stop", "Stop and clear the queue")
+@command("stop", "Stop")
 async def stop(interaction: discord.Interaction):
     async def action(vc):
         clear_all()
         vc.stop()
     await control(interaction, action, "Stopped.")
 
-@command("leave", "Leave and clear the queue")
+@command("leave", "Leave")
 async def leave(interaction: discord.Interaction):
     async def action(vc):
         if bot.player:
@@ -226,7 +274,7 @@ async def leave(interaction: discord.Interaction):
         await vc.disconnect()
     await control(interaction, action, "Bye. Queue cleared.")
 
-@command("clear", "Clear upcoming tracks, keeping the current one")
+@command("clear", "Clear queue")
 async def clear(interaction: discord.Interaction):
     async def action(vc):
         if row := head():
@@ -234,7 +282,18 @@ async def clear(interaction: discord.Interaction):
                 db.execute("DELETE FROM queue WHERE id>?", (row["id"],))
     await control(interaction, action, "Cleared upcoming tracks.")
 
-@command("queue", "Show the queue")
+@command("shuffle", "Shuffle queue")
+async def shuffle(interaction: discord.Interaction):
+    async def action(vc):
+        upcoming = db.execute("SELECT * FROM queue ORDER BY id LIMIT -1 OFFSET 1").fetchall()
+        mixed = random.sample(upcoming, len(upcoming))
+        with db:
+            db.executemany("UPDATE queue SET url=?, title=?, channel_id=? WHERE id=?",
+                           [(new["url"], new["title"], new["channel_id"], old["id"])
+                            for old, new in zip(upcoming, mixed)])
+    await control(interaction, action, "Shuffled.")
+
+@command("queue", "Show queue")
 async def show_queue(interaction: discord.Interaction):
     rows = db.execute("SELECT title FROM queue ORDER BY id LIMIT 15").fetchall()
     text = "\n".join(f"{i}. {r['title'][:100]}" for i, r in enumerate(rows, 1))
