@@ -16,7 +16,8 @@ ALLOWED = ("youtube.com", "youtu.be", "soundcloud.com")
 db = sqlite3.connect("bot.db")
 db.row_factory = sqlite3.Row
 db.executescript("""
-CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+DROP TABLE IF EXISTS queue;
+CREATE TABLE queue(id INTEGER PRIMARY KEY, url TEXT, title TEXT, channel_id INTEGER);
 CREATE TABLE IF NOT EXISTS cache(url TEXT PRIMARY KEY, path TEXT);
 """)
 
@@ -26,6 +27,18 @@ def head():
 def remove(row_id):
     with db:
         db.execute("DELETE FROM queue WHERE id=?", (row_id,))
+
+def clear_all():
+    with db:
+        db.execute("DELETE FROM queue")
+
+async def announce(row):
+    try:
+        channel = bot.get_partial_messageable(row["channel_id"])
+        title = discord.utils.escape_markdown(row["title"])
+        await channel.send(f"Now playing: {title}"[:1900])
+    except discord.HTTPException as e:
+        print(f"Couldn't announce track: {e}")
 
 # ---------- Resolving links into (url, title) ----------
 async def spotify_tracks(url):
@@ -98,12 +111,23 @@ async def cached_file(url):
 # ---------- Bot ----------
 class Bot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+        super().__init__(intents=discord.Intents.default(),
+                         allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.player = None
 
     async def setup_hook(self):
         await self.tree.sync(guild=GUILD)
+
+    async def on_voice_state_update(self, member, before, after):
+        if member.id != self.user.id or not before.channel or after.channel:
+            return
+        await asyncio.sleep(10)  # allow for a brief reconnect
+        vc = member.guild.voice_client
+        if not vc or not vc.is_connected():
+            if self.player:
+                self.player.cancel()
+            clear_all()
 
 bot = Bot()
 
@@ -118,9 +142,10 @@ async def play_queue(vc):
             loop = asyncio.get_running_loop()
             source = await discord.FFmpegOpusAudio.from_probe(path)
             vc.play(source, after=lambda err: loop.call_soon_threadsafe(done.set))
+            await announce(row)
             await done.wait()
             if not vc.is_connected():
-                break  # keep the track for next time
+                break
         except Exception as e:
             print(f"Failed on {row['title']}: {e}")
         remove(row["id"])
@@ -150,12 +175,13 @@ async def play(interaction: discord.Interaction, query: str):
     except Exception as e:
         return await interaction.followup.send(f"Couldn't load that: {e}"[:1900])
     with db:
-        db.executemany("INSERT INTO queue(url,title) VALUES(?,?)", tracks)
+        db.executemany("INSERT INTO queue(url,title,channel_id) VALUES(?,?,?)",
+                       [(url, title, interaction.channel_id) for url, title in tracks])
     start_player(vc)
     name = tracks[0][1] if len(tracks) == 1 else f"{len(tracks)} tracks"
     await interaction.followup.send(f"Queued {name}"[:1900])
 
-@command("resume", "Resume playback or a saved queue")
+@command("resume", "Resume paused playback")
 async def resume(interaction: discord.Interaction):
     await interaction.response.defer()
     if vc := await join(interaction):
@@ -187,18 +213,26 @@ async def skip(interaction: discord.Interaction):
 @command("stop", "Stop and clear the queue")
 async def stop(interaction: discord.Interaction):
     async def action(vc):
-        with db:
-            db.execute("DELETE FROM queue")
+        clear_all()
         vc.stop()
     await control(interaction, action, "Stopped.")
 
-@command("leave", "Leave, keeping the queue")
+@command("leave", "Leave and clear the queue")
 async def leave(interaction: discord.Interaction):
     async def action(vc):
         if bot.player:
             bot.player.cancel()
+        clear_all()
         await vc.disconnect()
-    await control(interaction, action, "Bye. Use /resume to continue.")
+    await control(interaction, action, "Bye. Queue cleared.")
+
+@command("clear", "Clear upcoming tracks, keeping the current one")
+async def clear(interaction: discord.Interaction):
+    async def action(vc):
+        if row := head():
+            with db:
+                db.execute("DELETE FROM queue WHERE id>?", (row["id"],))
+    await control(interaction, action, "Cleared upcoming tracks.")
 
 @command("queue", "Show the queue")
 async def show_queue(interaction: discord.Interaction):
