@@ -9,33 +9,42 @@ from dotenv import load_dotenv
 load_dotenv()
 log = logging.getLogger("musicbot")
 PREFETCH = 3
-GUILD = discord.Object(id=int(os.environ["GUILD_ID"]))
-CACHE = Path("cache")
-CACHE.mkdir(exist_ok=True)
+DATA = Path(os.getenv("DATA_DIR", "data"))
+CACHE = DATA / "cache"
+CACHE.mkdir(parents=True, exist_ok=True)
+MAX_FILE_BYTES = 100 * 1024 * 1024
+MAX_CACHE_BYTES = max(int(float(os.getenv("CACHE_MAX_GB") or 5) * 1024**3), 1024**3)
 MAX_SECONDS = 15 * 60
 ALLOWED = ("youtube.com", "youtu.be", "soundcloud.com")
 DISCORD_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
 MAX_MP3_BYTES = 50 * 1024 * 1024
-SPOTIFY_TOKEN = Path("spotify_token.txt")
+SPOTIFY_TOKEN = DATA / "spotify_token.txt"
 
-db = sqlite3.connect("bot.db")
+db = sqlite3.connect(DATA / "bot.db")
 db.row_factory = sqlite3.Row
 db.executescript("""
 DROP TABLE IF EXISTS queue;
-CREATE TABLE queue(id INTEGER PRIMARY KEY, url TEXT, title TEXT, channel_id INTEGER);
+CREATE TABLE queue(id INTEGER PRIMARY KEY, url TEXT, title TEXT, channel_id INTEGER, guild_id INTEGER);
 CREATE TABLE IF NOT EXISTS cache(url TEXT PRIMARY KEY, path TEXT);
 """)
 
-def head():
-    return db.execute("SELECT * FROM queue ORDER BY id LIMIT 1").fetchone()
+def queued(guild_id, limit=-1):
+    return db.execute("SELECT * FROM queue WHERE guild_id=? ORDER BY id LIMIT ?",
+                      (guild_id, limit)).fetchall()
 
-def remove(row_id):
-    with db:
-        db.execute("DELETE FROM queue WHERE id=?", (row_id,))
+def head(guild_id):
+    return next(iter(queued(guild_id, 1)), None)
 
-def clear_all():
+def remove(*row_ids):
     with db:
-        db.execute("DELETE FROM queue")
+        db.executemany("DELETE FROM queue WHERE id=?", [(i,) for i in row_ids])
+
+def clear_all(guild_id):
+    with db:
+        db.execute("DELETE FROM queue WHERE guild_id=?", (guild_id,))
+
+def active_guilds():
+    return [r[0] for r in db.execute("SELECT DISTINCT guild_id FROM queue")]
 
 async def announce(row):
     try:
@@ -114,6 +123,7 @@ def download(url):
         "format": "bestaudio/best",
         "outtmpl": str(CACHE / "%(extractor)s-%(id)s.%(ext)s"),
         "noplaylist": True,
+        "max_filesize": MAX_FILE_BYTES,
         "quiet": True,
         "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_SECONDS}"),
     }
@@ -122,8 +132,8 @@ def download(url):
     if "entries" in info:
         info = next(iter(info["entries"]), {})
     files = info.get("requested_downloads")
-    if not files:
-        raise ValueError("Nothing downloaded (no result, live stream or too long).")
+    if not files or not Path(files[0]["filepath"]).exists():
+        raise ValueError("Nothing downloaded (no result, live stream, too long or too big).")
     return files[0]["filepath"]
 
 async def download_mp3(url):
@@ -150,11 +160,32 @@ def lookup(url):
     row = db.execute("SELECT path FROM cache WHERE url=?", (url,)).fetchone()
     return row["path"] if row and Path(row["path"]).exists() else None
 
+def prune_cache(room=0):
+    """Delete least recently used files until there is space for `room` bytes."""
+    keep = {lookup(r["url"]) for g in active_guilds() for r in queued(g, PREFETCH + 1)}
+    files = sorted((f for f in CACHE.iterdir() if f.is_file()), key=lambda f: f.stat().st_mtime)
+    total = sum(f.stat().st_size for f in files)
+    for f in files:
+        if total + room <= MAX_CACHE_BYTES:
+            break
+        if str(f) in keep:
+            continue
+        size = f.stat().st_size
+        try:
+            f.unlink()
+        except OSError as e:
+            log.warning("Couldn't remove %s: %s", f.name, e)
+            continue
+        total -= size
+        log.info("Cache full, removed %s", f.name)
+
 async def cached_file(url, title):
     async with download_lock:  # one download at a time, never the same file twice
         if path := lookup(url):
             log.info("Cache hit: %s", title)
+            os.utime(path)  # mark as recently used
             return path
+        prune_cache(room=2 * MAX_FILE_BYTES)  # leave room before writing
         log.info("Downloading: %s", title)
         started = time.monotonic()
         if urlparse(url).hostname in DISCORD_HOSTS:
@@ -169,7 +200,9 @@ async def cached_file(url, title):
 
 async def prefetch_upcoming():
     while True:
-        rows = db.execute("SELECT * FROM queue ORDER BY id LIMIT ? OFFSET 1", (PREFETCH,)).fetchall()
+        per_guild = [queued(g, PREFETCH + 1)[1:] for g in active_guilds()]
+        # every server's next track first, then the ones after
+        rows = [r for i in range(PREFETCH) for q in per_guild for r in q[i:i + 1]]
         row = next((r for r in rows if r["url"] not in failed and not lookup(r["url"])), None)
         if not row:
             return
@@ -196,11 +229,11 @@ class Bot(discord.Client):
         super().__init__(intents=discord.Intents.default(),
                          allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
-        self.player = None
+        self.players = {}
         self.prefetcher = None
 
     async def setup_hook(self):
-        await self.tree.sync(guild=GUILD)
+        await self.tree.sync()
 
     async def on_voice_state_update(self, member, before, after):
         if member.id != self.user.id or not before.channel or after.channel:
@@ -208,24 +241,26 @@ class Bot(discord.Client):
         await asyncio.sleep(10)  # allow for a brief reconnect
         vc = member.guild.voice_client
         if not vc or not vc.is_connected():
-            if self.player:
-                self.player.cancel()
-            clear_all()
+            stop_player(member.guild.id)
+            clear_all(member.guild.id)
 
 bot = Bot()
 
 async def play_queue(vc):
-    while vc.is_connected() and (row := head()):
+    guild_id = vc.guild.id
+    while vc.is_connected() and (row := head(guild_id)):
         try:
             path = await cached_file(row["url"], row["title"])
-            # skipped or stopped while downloading?
-            if not head() or head()["id"] != row["id"]:
+            source = await discord.FFmpegOpusAudio.from_probe(path)
+            # skipped or stopped while we were getting it ready?
+            current = head(guild_id)
+            if not current or current["id"] != row["id"]:
+                source.cleanup()
                 continue
             done = asyncio.Event()
             loop = asyncio.get_running_loop()
-            source = await discord.FFmpegOpusAudio.from_probe(path)
             vc.play(source, after=lambda err: loop.call_soon_threadsafe(done.set))
-            log.info("Now playing: %s", row["title"])
+            log.info("[%s] Now playing: %s", vc.guild.name, row["title"])
             prefetch()
             await announce(row)
             await done.wait()
@@ -236,8 +271,13 @@ async def play_queue(vc):
         remove(row["id"])
 
 def start_player(vc):
-    if bot.player is None or bot.player.done():
-        bot.player = asyncio.create_task(play_queue(vc))
+    task = bot.players.get(vc.guild.id)
+    if task is None or task.done():
+        bot.players[vc.guild.id] = asyncio.create_task(play_queue(vc))
+
+def stop_player(guild_id):
+    if task := bot.players.pop(guild_id, None):
+        task.cancel()
 
 async def join(interaction):
     voice = interaction.user.voice
@@ -248,7 +288,10 @@ async def join(interaction):
     return vc or await voice.channel.connect(self_deaf=True)
 
 def command(name, description):
-    return bot.tree.command(name=name, description=description, guild=GUILD)
+    def register(func):
+        cmd = bot.tree.command(name=name, description=description)(func)
+        return app_commands.guild_only(cmd)
+    return register
 
 @command("play", "Play something")
 @app_commands.describe(query="Link or query")
@@ -264,8 +307,9 @@ async def play(interaction: discord.Interaction, query: str):
         log.warning("Couldn't load %r: %s", query, e)
         return await interaction.followup.send(f"Couldn't load that: {e}"[:1900])
     with db:
-        db.executemany("INSERT INTO queue(url,title,channel_id) VALUES(?,?,?)",
-                       [(url, title, interaction.channel_id) for url, title in tracks])
+        db.executemany("INSERT INTO queue(url,title,channel_id,guild_id) VALUES(?,?,?,?)",
+                       [(url, title, interaction.channel_id, interaction.guild_id)
+                        for url, title in tracks])
     log.info("Queued %d track(s) for %s", len(tracks), interaction.user)
     start_player(vc)
     prefetch()
@@ -292,50 +336,67 @@ async def pause(interaction: discord.Interaction):
     async def action(vc): vc.pause()
     await control(interaction, action, "Paused.")
 
+def advance(vc, count):
+    """Drop the first `count` tracks, including the current one."""
+    rows = queued(vc.guild.id, count)
+    if vc.is_playing() or vc.is_paused():
+        remove(*[r["id"] for r in rows[1:]])
+        vc.stop()  # the player removes the current track
+    else:
+        remove(*[r["id"] for r in rows])
+    prefetch()
+
 @command("skip", "Skip")
-async def skip(interaction: discord.Interaction):
+@app_commands.describe(count="How many")
+async def skip(interaction: discord.Interaction, count: app_commands.Range[int, 1] = 1):
     async def action(vc):
-        if vc.is_playing() or vc.is_paused():
-            vc.stop()
-        elif row := head():
-            remove(row["id"])
-    await control(interaction, action, "Skipped.")
+        advance(vc, count)
+    await control(interaction, action, f"Skipped {min(count, len(queued(interaction.guild_id)))}.")
+
+@command("jump", "Jump")
+@app_commands.describe(track="Queue number")
+async def jump(interaction: discord.Interaction, track: int):
+    total = len(queued(interaction.guild_id))
+    if not 2 <= track <= total:
+        return await interaction.response.send_message(
+            f"Pick a number from 2 to {total}." if total > 1 else "Nothing to jump to.",
+            ephemeral=True)
+    async def action(vc):
+        advance(vc, track - 1)
+    await control(interaction, action, f"Jumped to {track}.")
 
 @command("stop", "Stop")
 async def stop(interaction: discord.Interaction):
     async def action(vc):
-        clear_all()
+        clear_all(vc.guild.id)
         vc.stop()
     await control(interaction, action, "Stopped.")
 
 @command("leave", "Leave")
 async def leave(interaction: discord.Interaction):
     async def action(vc):
-        if bot.player:
-            bot.player.cancel()
-        clear_all()
+        stop_player(vc.guild.id)
+        clear_all(vc.guild.id)
         await vc.disconnect()
     await control(interaction, action, "Bye. Queue cleared.")
 
 @command("clear", "Clear queue")
 async def clear(interaction: discord.Interaction):
     async def action(vc):
-        if row := head():
-            with db:
-                db.execute("DELETE FROM queue WHERE id>?", (row["id"],))
+        remove(*[r["id"] for r in queued(vc.guild.id)[1:]])
     await control(interaction, action, "Cleared upcoming tracks.")
 
 @command("shuffle", "Shuffle queue")
 async def shuffle(interaction: discord.Interaction):
     async def action(vc):
-        upcoming = db.execute("SELECT * FROM queue ORDER BY id LIMIT -1 OFFSET 1").fetchall()
+        upcoming = queued(vc.guild.id)[1:]
         reorder(upcoming, random.sample(upcoming, len(upcoming)))
     await control(interaction, action, "Shuffled.")
 
 @command("move", "Move track")
 @app_commands.describe(track="Queue number", to="New number")
 async def move(interaction: discord.Interaction, track: int, to: int):
-    rows = db.execute("SELECT * FROM queue ORDER BY id").fetchall()
+    rows = queued(interaction.guild_id)
     # number 1 is the current track, so it stays put
     if not (2 <= track <= len(rows) and 2 <= to <= len(rows)):
         return await interaction.response.send_message(
@@ -349,13 +410,17 @@ async def move(interaction: discord.Interaction, track: int, to: int):
 
 @command("queue", "Show queue")
 async def show_queue(interaction: discord.Interaction):
-    rows = db.execute("SELECT title FROM queue ORDER BY id LIMIT 15").fetchall()
+    rows = queued(interaction.guild_id, 15)
     text = "\n".join(f"{i}. {r['title'][:100]}" for i, r in enumerate(rows, 1))
     await interaction.response.send_message(text[:1900] or "Queue is empty.")
 
 @bot.event
 async def on_ready():
+    log.info("Cache limit: %.1f GB", MAX_CACHE_BYTES / 1024**3)
     log.info("Logged in as %s", bot.user)
+    # remove the old single-server commands so they don't show up twice
+    for guild in bot.guilds:
+        await bot.tree.sync(guild=guild)
 
 @bot.event
 async def on_app_command_completion(interaction, cmd):
@@ -365,4 +430,7 @@ async def on_app_command_completion(interaction, cmd):
 async def on_command_error(interaction, error):
     log.error("Command failed", exc_info=error)
 
+for leftover in (*CACHE.glob("*.part"), *CACHE.glob("*.ytdl")):
+    leftover.unlink()
+prune_cache()
 bot.run(os.environ["DISCORD_TOKEN"], root_logger=True)

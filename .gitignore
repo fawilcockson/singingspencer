@@ -1,4 +1,3 @@
-/cache
+data
 .venv
-bot.db
 .env

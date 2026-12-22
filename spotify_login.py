@@ -36,6 +36,8 @@ request = urllib.request.Request(
     data=urllib.parse.urlencode({"grant_type": "authorization_code",
                                  "code": result["code"], "redirect_uri": REDIRECT}).encode(),
     headers={"Authorization": "Basic " + base64.b64encode(f"{client}:{secret}".encode()).decode()})
+data = Path(os.getenv("DATA_DIR", "data"))
+data.mkdir(exist_ok=True)
 with urllib.request.urlopen(request) as response:
-    Path("spotify_token.txt").write_text(json.load(response)["refresh_token"])
-print("Saved spotify_token.txt")
+    (data / "spotify_token.txt").write_text(json.load(response)["refresh_token"])
+print("Saved data/spotify_token.txt")
