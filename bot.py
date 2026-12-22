@@ -1,4 +1,4 @@
-import asyncio, hashlib, os, random, re, sqlite3
+import asyncio, hashlib, logging, os, random, re, sqlite3, time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -7,6 +7,8 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 load_dotenv()
+log = logging.getLogger("musicbot")
+PREFETCH = 3
 GUILD = discord.Object(id=int(os.environ["GUILD_ID"]))
 CACHE = Path("cache")
 CACHE.mkdir(exist_ok=True)
@@ -41,7 +43,7 @@ async def announce(row):
         title = discord.utils.escape_markdown(row["title"])
         await channel.send(f"Now playing: {title}"[:1900])
     except discord.HTTPException as e:
-        print(f"Couldn't announce track: {e}")
+        log.warning("Couldn't announce track: %s", e)
 
 # ---------- Resolving links into (url, title) ----------
 async def spotify_tracks(url):
@@ -141,17 +143,52 @@ async def download_mp3(url):
     path.write_bytes(data)
     return str(path)
 
-async def cached_file(url):
+download_lock = asyncio.Lock()
+failed = set()
+
+def lookup(url):
     row = db.execute("SELECT path FROM cache WHERE url=?", (url,)).fetchone()
-    if row and Path(row["path"]).exists():
-        return row["path"]
-    if urlparse(url).hostname in DISCORD_HOSTS:
-        path = await download_mp3(url)
-    else:
-        path = await asyncio.to_thread(download, url)
+    return row["path"] if row and Path(row["path"]).exists() else None
+
+async def cached_file(url, title):
+    async with download_lock:  # one download at a time, never the same file twice
+        if path := lookup(url):
+            log.info("Cache hit: %s", title)
+            return path
+        log.info("Downloading: %s", title)
+        started = time.monotonic()
+        if urlparse(url).hostname in DISCORD_HOSTS:
+            path = await download_mp3(url)
+        else:
+            path = await asyncio.to_thread(download, url)
+        with db:
+            db.execute("INSERT OR REPLACE INTO cache VALUES(?,?)", (url, path))
+        log.info("Downloaded: %s (%.1f MB in %.1fs)", title,
+                 Path(path).stat().st_size / 1e6, time.monotonic() - started)
+        return path
+
+async def prefetch_upcoming():
+    while True:
+        rows = db.execute("SELECT * FROM queue ORDER BY id LIMIT ? OFFSET 1", (PREFETCH,)).fetchall()
+        row = next((r for r in rows if r["url"] not in failed and not lookup(r["url"])), None)
+        if not row:
+            return
+        try:
+            await cached_file(row["url"], row["title"])
+        except Exception:
+            failed.add(row["url"])
+            log.exception("Pre-download failed: %s", row["title"])
+
+def prefetch():
+    if bot.prefetcher is None or bot.prefetcher.done():
+        bot.prefetcher = asyncio.create_task(prefetch_upcoming())
+
+def reorder(old_rows, new_rows):
     with db:
-        db.execute("INSERT OR REPLACE INTO cache VALUES(?,?)", (url, path))
-    return path
+        db.executemany("UPDATE queue SET url=?, title=?, channel_id=? WHERE id=?",
+                       [(n["url"], n["title"], n["channel_id"], o["id"])
+                        for o, n in zip(old_rows, new_rows)])
+    prefetch()
 
 # ---------- Bot ----------
 class Bot(discord.Client):
@@ -160,6 +197,7 @@ class Bot(discord.Client):
                          allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.player = None
+        self.prefetcher = None
 
     async def setup_hook(self):
         await self.tree.sync(guild=GUILD)
@@ -179,7 +217,7 @@ bot = Bot()
 async def play_queue(vc):
     while vc.is_connected() and (row := head()):
         try:
-            path = await cached_file(row["url"])
+            path = await cached_file(row["url"], row["title"])
             # skipped or stopped while downloading?
             if not head() or head()["id"] != row["id"]:
                 continue
@@ -187,12 +225,14 @@ async def play_queue(vc):
             loop = asyncio.get_running_loop()
             source = await discord.FFmpegOpusAudio.from_probe(path)
             vc.play(source, after=lambda err: loop.call_soon_threadsafe(done.set))
+            log.info("Now playing: %s", row["title"])
+            prefetch()
             await announce(row)
             await done.wait()
             if not vc.is_connected():
                 break
-        except Exception as e:
-            print(f"Failed on {row['title']}: {e}")
+        except Exception:
+            log.exception("Playback failed: %s", row["title"])
         remove(row["id"])
 
 def start_player(vc):
@@ -221,11 +261,14 @@ async def play(interaction: discord.Interaction, query: str):
         if not tracks:
             raise ValueError("Nothing found.")
     except Exception as e:
+        log.warning("Couldn't load %r: %s", query, e)
         return await interaction.followup.send(f"Couldn't load that: {e}"[:1900])
     with db:
         db.executemany("INSERT INTO queue(url,title,channel_id) VALUES(?,?,?)",
                        [(url, title, interaction.channel_id) for url, title in tracks])
+    log.info("Queued %d track(s) for %s", len(tracks), interaction.user)
     start_player(vc)
+    prefetch()
     name = tracks[0][1] if len(tracks) == 1 else f"{len(tracks)} tracks"
     await interaction.followup.send(f"Queued {name}"[:1900])
 
@@ -286,12 +329,23 @@ async def clear(interaction: discord.Interaction):
 async def shuffle(interaction: discord.Interaction):
     async def action(vc):
         upcoming = db.execute("SELECT * FROM queue ORDER BY id LIMIT -1 OFFSET 1").fetchall()
-        mixed = random.sample(upcoming, len(upcoming))
-        with db:
-            db.executemany("UPDATE queue SET url=?, title=?, channel_id=? WHERE id=?",
-                           [(new["url"], new["title"], new["channel_id"], old["id"])
-                            for old, new in zip(upcoming, mixed)])
+        reorder(upcoming, random.sample(upcoming, len(upcoming)))
     await control(interaction, action, "Shuffled.")
+
+@command("move", "Move track")
+@app_commands.describe(track="Queue number", to="New number")
+async def move(interaction: discord.Interaction, track: int, to: int):
+    rows = db.execute("SELECT * FROM queue ORDER BY id").fetchall()
+    # number 1 is the current track, so it stays put
+    if not (2 <= track <= len(rows) and 2 <= to <= len(rows)):
+        return await interaction.response.send_message(
+            f"Pick numbers from 2 to {len(rows)}." if len(rows) > 1 else "Nothing to move.",
+            ephemeral=True)
+    async def action(vc):
+        new = list(rows)
+        new.insert(to - 1, new.pop(track - 1))
+        reorder(rows, new)
+    await control(interaction, action, f"Moved {track} to {to}.")
 
 @command("queue", "Show queue")
 async def show_queue(interaction: discord.Interaction):
@@ -299,4 +353,16 @@ async def show_queue(interaction: discord.Interaction):
     text = "\n".join(f"{i}. {r['title'][:100]}" for i, r in enumerate(rows, 1))
     await interaction.response.send_message(text[:1900] or "Queue is empty.")
 
-bot.run(os.environ["DISCORD_TOKEN"])
+@bot.event
+async def on_ready():
+    log.info("Logged in as %s", bot.user)
+
+@bot.event
+async def on_app_command_completion(interaction, cmd):
+    log.info("/%s used by %s", cmd.name, interaction.user)
+
+@bot.tree.error
+async def on_command_error(interaction, error):
+    log.error("Command failed", exc_info=error)
+
+bot.run(os.environ["DISCORD_TOKEN"], root_logger=True)
